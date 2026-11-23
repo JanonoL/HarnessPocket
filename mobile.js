@@ -673,7 +673,14 @@
     var m = /^dsh-resource:\/\/file\/session\/([^/]+)\/(.*)$/.exec(address);
     var url;
     if (m !== null) {
-      url = "/__gw_file?session=" + encodeURIComponent(decodeURIComponent(m[1])) + "&path=" + encodeURIComponent(m[2].split("/").map(decodeURIComponent).join("/"));
+      var sessionId = decodeURIComponent(m[1]);
+      var rel = m[2].split("/").map(decodeURIComponent).join("/");
+      // 有些 DSH 版本会把绝对路径塞进 session 形式（畸形地址）：这时按绝对路径交给网关
+      if (/^([A-Za-z]:[\\/]|[\\/]{1,2})/u.test(rel)) {
+        url = "/__gw_file?absolute=" + encodeURIComponent(rel);
+      } else {
+        url = "/__gw_file?session=" + encodeURIComponent(sessionId) + "&path=" + encodeURIComponent(rel);
+      }
     } else {
       var abs = /^dsh-resource:\/\/file\/absolute\/(.*)$/.exec(address);
       if (abs !== null) {

@@ -40,6 +40,8 @@ function loadConfig() {
     dshAuth: env.HARNESS_GW_DSH_AUTH ? env.HARNESS_GW_DSH_AUTH !== "0" : fileCfg.dshAuth !== false,
     // 本机 harness 凭据文件（内含会话签名密钥）；默认 %DSH_HOME%\.credentials.yaml
     dshCredentialsPath: env.HARNESS_GW_DSH_CREDENTIALS || fileCfg.dshCredentialsPath || "",
+    // 兜底读文件时除「会话工作区及其父目录」外额外允许的根目录（可选，便于跨项目预览）
+    extraRoots: Array.isArray(fileCfg.extraRoots) ? fileCfg.extraRoots.filter((p) => typeof p === "string" && p !== "") : [],
     sessionTtlMs: 30 * 24 * 3600 * 1000,
     loginRateLimit: 5,       // 每 IP 每窗口最多失败次数
     loginWindowMs: 15 * 60 * 1000
@@ -366,28 +368,57 @@ function streamRange(res, filePath, start, end) {
   stream.pipe(res);
 }
 
+// 允许读取的根目录：会话工作区 + 每个工作区的父目录（覆盖同级项目/多工作区场景）+ 配置 extraRoots
+function allowedRoots(cwds) {
+  const roots = new Set();
+  for (const cwd of cwds.values()) {
+    const base = resolve(cwd);
+    roots.add(base);
+    const parent = dirname(base);
+    if (parent !== base) roots.add(parent);
+  }
+  for (const extra of config.extraRoots) {
+    try { roots.add(resolve(extra)); } catch { /* 忽略无效配置 */ }
+  }
+  return [...roots];
+}
+function withinAny(filePath, roots) {
+  const low = filePath.toLowerCase();
+  return roots.some((root) => {
+    const r = root.toLowerCase().replace(/[\\/]+$/u, "");
+    return low === r || low.startsWith(r + "\\") || low.startsWith(r + "/");
+  });
+}
+// 绝对路径判定（Windows 盘符路径 / POSIX 以 / 开头）
+function looksAbsolute(p) {
+  return /^([A-Za-z]:[\\/]|[\\/]{1,2})/u.test(p);
+}
+
 // /__gw_file?session=<会话id>&path=<工作区相对路径>  或  ?absolute=<绝对路径>
 async function handleGwFile(req, res, url) {
   const sessionId = url.searchParams.get("session") ?? "";
   const relPath = url.searchParams.get("path") ?? "";
   const absolute = url.searchParams.get("absolute") ?? "";
   let filePath;
-  let inside;
   try {
     const cwds = await sessionCwds();
+    const roots = allowedRoots(cwds);
+    let target;
     if (absolute !== "") {
-      filePath = resolve(absolute);
-      inside = [...cwds.values()].some((cwd) => filePath.toLowerCase().startsWith(resolve(cwd).toLowerCase()));
+      target = absolute;
+    } else if (looksAbsolute(relPath)) {
+      // 畸形地址：某些 DSH 版本会把绝对路径塞进 session 形式，直接按绝对路径处理
+      target = relPath;
     } else {
       const cwd = cwds.get(sessionId);
       if (cwd === undefined) return sendJson(res, 404, { ok: false, reason: `未知会话 ${sessionId}（可能是新会话，稍后重试）` });
-      filePath = resolve(cwd, relPath);
-      inside = filePath.toLowerCase().startsWith(resolve(cwd).toLowerCase());
+      target = resolve(cwd, relPath);
     }
+    filePath = resolve(target);
+    if (!withinAny(filePath, roots)) return sendJson(res, 403, { ok: false, reason: "只允许读取工作区（或其父目录）内的文件" });
   } catch (error) {
     return sendJson(res, 502, { ok: false, reason: `解析路径失败: ${error.message}` });
   }
-  if (!inside) return sendJson(res, 403, { ok: false, reason: "只允许读取会话工作区内的文件" });
   let stat;
   try { stat = statSync(filePath); } catch { return sendJson(res, 404, { ok: false, reason: "文件不存在或无法访问" }); }
   if (!stat.isFile()) return sendJson(res, 400, { ok: false, reason: "不是普通文件" });
